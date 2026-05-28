@@ -1,0 +1,82 @@
+{
+  "schema": "autobuilder.intent_card.v1",
+  "prd_source": "/home/jsy/wintermute/autobuilder/PRD-daily-receipt-printer.md",
+  "intent_slug": "daily-receipt-printer",
+  "created_at": "2026-05-28T15:50:00Z",
+  "root_motivation": "daily-receipt's Rust core encodes ESC/POS bytes but stops there by design — the README explicitly says 'downstream wrappers and a future daily-receipt-printer crate own that.' Without this wrapper, the byte stream sits in /tmp or a state directory, never reaches paper, and the year-end scroll never accumulates. The whole point of the project is the daily tactile beat; without the printer wrapper, the project is silent.",
+  "user_persona": "Joe Yen on wintermute. Wants `receipt today` to fire once per day at 21:30 (systemd-user timer), pull today's content payload from ~/.claude/daily-receipt/<date>.json, render via daily-receipt's encoder, and push the bytes at /dev/usb/lp0 (MASUNG IP1000, VID:PID 0485:7541, usblp driver, group lp). State is a single date file at ~/.local/state/daily-receipt/last-printed-date.txt; idempotency is the whole correctness story.",
+  "unfakeable_metric": {
+    "name": "acceptance_tests_passing_count",
+    "lower_is_better": false,
+    "harness_command": "cargo test --release --tests 2>&1 | grep -E '^test acceptance_' | wc -l",
+    "target": 9
+  },
+  "acceptance_criteria": [
+    {"id": "AC1", "level": "MUST", "description": "receipt today --dry-run with a fixture summary + content writes a non-empty byte stream to stdout that begins with ESC '@' (0x1B 0x40). Same payload twice = same bytes (delegated to daily-receipt's AC3 determinism).", "test": "tests/acceptance_ac1_dryrun_init.rs"},
+    {"id": "AC2", "level": "MUST", "description": "With no $DAILY_RECEIPT_* env vars and no flags, receipt today --dry-run --date 2026-05-27 synthesizes a quiet-day glyph and renders without panicking. Output contains GS '*' raster command bytes (0x1D 0x2A).", "test": "tests/acceptance_ac2_quiet_fallback.rs"},
+    {"id": "AC3", "level": "MUST", "description": "Idempotency: running receipt today --dry-run twice for the same date writes the byte stream the first time and exits 0 with an 'already printed YYYY-MM-DD' stderr message the second time. State file matches today's ISO date. --force overrides.", "test": "tests/acceptance_ac3_idempotent.rs"},
+    {"id": "AC4", "level": "MUST", "description": "State file write is atomic: middle-of-write SIGKILL (simulated by writing to a path the test then truncates) leaves the original file unchanged. Tested via tempfile::NamedTempFile rename semantics.", "test": "tests/acceptance_ac4_atomic_state.rs"},
+    {"id": "AC5", "level": "MUST", "description": "receipt status --json returns valid JSON with all keys present (device_present, device_path, group_ok, user_in_lp, last_printed_date, state_file) even when the printer is absent or /dev/usb/lp0 does not exist. device_present: false is not an error — exit 0.", "test": "tests/acceptance_ac5_status_json.rs"},
+    {"id": "AC6", "level": "MUST", "description": "receipt today against a non-existent device path (DAILY_RECEIPT_DEVICE=/tmp/nope overrides default) exits with code 4 and writes no state-file update. Error message names the path and suggests checking the cable.", "test": "tests/acceptance_ac6_missing_device.rs"},
+    {"id": "AC7", "level": "MUST", "description": "systemd unit files in units/ parse cleanly with systemd-analyze verify (test runs verify against the installed copies in a tempdir). Timer's OnCalendar parses as *-*-* 21:30:00.", "test": "tests/acceptance_ac7_systemd_verify.rs"},
+    {"id": "AC8", "level": "MUST", "description": "install.sh is idempotent: running it twice produces identical ~/.config/systemd/user/ contents and the second run exits 0. Tested in a tempfile::TempDir sandboxed $HOME.", "test": "tests/acceptance_ac8_install_idempotent.rs"},
+    {"id": "AC9", "level": "MUST", "description": "receipt test writes the canonical 3-line ESC/POS smoke strip (\\x1B@ + 'MASUNG IP1000 smoke test\\n2026-05-27 receipt\\nOK\\n' + 4 line feeds + \\x1DV\\x42\\x00) to the device path. With --dry-run, writes to stdout. Byte count exactly 78 ± date format drift; covered by a snapshot test.", "test": "tests/acceptance_ac9_smoke_strip.rs"}
+  ],
+  "scope": [
+    "Binary `receipt` with subcommands: today (--force, --dry-run, --date, --content, --summary), status (--json), test (--dry-run)",
+    "Source layout: src/main.rs (clap dispatch), src/today.rs (render+print flow), src/state.rs (atomic state file via tempfile + rename), src/status.rs (status JSON), src/smoke.rs (`receipt test` payload)",
+    "systemd units in units/: daily-receipt.service (Type=oneshot, ExecStart=%h/.local/bin/receipt today), daily-receipt.timer (OnCalendar=*-*-* 21:30:00, Persistent=true)",
+    "install.sh — copies units to ~/.config/systemd/user/ idempotently and runs systemctl --user enable --now daily-receipt.timer",
+    "Content payload resolution order: --content flag > $DAILY_RECEIPT_CONTENT_DIR/<date>.json > ~/.claude/daily-receipt/<date>.json > deterministic quiet-day glyph seeded by u32(YYYYMMDD)",
+    "Summary payload via --summary or $DAILY_RECEIPT_SUMMARY_DIR/<date>.json; absent → synthesize {date, commits:0, repos:[]}",
+    "Render path: shell out to `daily-receipt render` (path via $DAILY_RECEIPT_BIN or PATH lookup); fall back to direct library use if daily-receipt is a path dependency",
+    "Device write: O_WRONLY open of /dev/usb/lp0 (overridable via $DAILY_RECEIPT_DEVICE or --device flag for tests); write all bytes; close; on success atomically update last-printed-date.txt",
+    "Exit codes — 0:success/already-printed, 2:bad CLI args, 3:render failure, 4:device not present/not writable, 5:state-file write failure",
+    "Deps strictly: clap, chrono, anyhow, tempfile (atomic write), serde_json (status output), maybe daily-receipt path dep. NO libusb/rusb. NO network. NO unsafe."
+  ],
+  "non_goals": [
+    "ESC/POS bidirectional status (paper-out detect, cover-open) — v0.2",
+    "Auto-cutter handling (IP1000 is tear-bar)",
+    "Haiku composition or Claude API calls — upstream PRD-daily-receipt-haiku",
+    "Day-type override CLI (receipt today --type <kind>) — v0.2",
+    "Retry on transient device error — v0.1 fails fast",
+    "Owning XDG path conventions beyond fallback (~/.local/state, ~/.config)"
+  ],
+  "hard_constraints": {
+    "rust_edition": "2024",
+    "target_kind": "cli",
+    "deny_unsafe": true,
+    "max_deps": 12,
+    "msrv": "1.85",
+    "additional": {
+      "binary_install_path": "~/.local/bin/receipt",
+      "dual_license": "MIT+Apache-2.0",
+      "github_repo": "j0yen/daily-receipt-printer",
+      "depends_on_runtime_tools": "daily-receipt (encoder), systemd-user, kernel usblp module",
+      "device_path_default": "/dev/usb/lp0",
+      "device_vid_pid": "0485:7541 (MASUNG IP1000)"
+    }
+  },
+  "five_whys_trace": [
+    {"why": 1, "q": "Why build daily-receipt-printer?",
+     "a": "daily-receipt's Rust core stops at a byte stream by design. Without a wrapper, the bytes never reach paper, the daily tactile beat never happens, and the year-end scroll never accumulates."},
+    {"why": 2, "q": "Why a separate crate rather than extending daily-receipt?",
+     "a": "PRD-daily-receipt explicitly states 'Rust core never touches the printer; downstream wrappers and a future daily-receipt-printer crate own that.' Keeping the encoder pure-byte-stream means it stays testable without a device and reusable for non-printer outputs (e-ink, JSON archive, year-end scroll renderer)."},
+    {"why": 3, "q": "Why kernel usblp character device instead of libusb?",
+     "a": "The MASUNG IP1000 is bound to the in-tree usblp driver and exposes /dev/usb/lp0. usblp gives us the kernel's queueing + retry layer for free and avoids pulling libusb into the dep tree. The smoke test on 2026-05-27 already proved the device accepts writes via this path."},
+    {"why": 4, "q": "Why systemd-user timer rather than cron or a daemon?",
+     "a": "systemd-user timers are journal-attached (good for debugging missed days), Persistent=true catches missed firings after a reboot, and 'the timer IS the daemon' (PRD §Non-functional). Avoids a long-running process owning the printer."},
+    {"why": 5, "q": "Why idempotency keyed on a single date file?",
+     "a": "PRD §3 step 2: state lives in ~/.local/state/daily-receipt/last-printed-date.txt. One date string, atomic write via tempfile rename. Simpler than a SQLite ledger; correctness comes from atomic rename semantics. Multiple timer firings on the same day (e.g. user manually runs `receipt today` after the 21:30 fire) all become no-ops without --force."}
+  ],
+  "ambiguities_resolved": [
+    {"question": "How does the printer wrapper find daily-receipt's encoder?",
+     "resolution": "Shell out to `daily-receipt render` with content + summary paths as args. Path resolution: $DAILY_RECEIPT_BIN > `which daily-receipt`. If neither resolves, exit 3 with a 'daily-receipt encoder not found in PATH' message. Path dep variant deferred to v0.2."},
+    {"question": "What does --dry-run do?",
+     "resolution": "PRD §3 + AC1/AC3/AC9: --dry-run writes the rendered byte stream to stdout (binary-safe) and skips the device open + state-file update. For idempotency AC3, --dry-run still consults the state file so the 'already printed' branch is exercised."},
+    {"question": "What if the state directory does not exist?",
+     "resolution": "First write creates ~/.local/state/daily-receipt/ via fs::create_dir_all. mkdir -p semantics; idempotent."},
+    {"question": "AC4 SIGKILL simulation — how do we test atomicity without actually SIGKILLing?",
+     "resolution": "Use tempfile::NamedTempFile::persist semantics: write payload to a tempfile in the same directory, then atomically rename to the target. Tests verify the rename is the only mutation visible to a concurrent reader; the failure mode is the tempfile being left behind (caller does not see partial state on the target path). The AC's literal SIGKILL is moot when rename(2) is atomic on the same filesystem."}
+  ]
+}
