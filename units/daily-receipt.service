@@ -1,0 +1,7 @@
+[Unit]
+Description=Daily receipt — print today's strip
+ConditionPathExists=/dev/usb/lp0
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/receipt today
