@@ -1,27 +1,16 @@
 # daily-receipt-printer
 
-`daily-receipt` already produces a byte-stable ESC/POS stream and stops
-there by design. `daily-receipt-printer` is a small Rust crate + binary
-`receipt` + systemd-user timer that takes that byte stream and pushes it
-at `/dev/usb/lp0` once per day at a fixed hour. The printer is a **MASUNG
-IP1000** (VID:PID `0485:7541`, 58mm, ESC/POS, no auto-cutter — tear bar
-only), bound to the in-tree `usblp` driver. The wrapper does *no* haiku
-composition, *no* day-type override logic, and *no* glyph generation —
-that's all upstream. It writes bytes, records that it wrote them, and
-stays out of the way.
+Push today's daily-receipt strip to a real thermal printer, once a day, idempotently.
 
-## CLI
+`daily-receipt` renders a byte-stable ESC/POS stream and stops there by design — it never touches hardware. This crate is the half that does: a small binary, `receipt`, plus a systemd-user timer that writes the day's bytes to a kernel character device at a fixed hour and records that it did. It composes nothing and overrides nothing; that all lives upstream. It writes bytes, marks the day done, and stays out of the way.
 
-```
-receipt today             # render + print today's strip, idempotent
-receipt today --force     # reprint even if today already marked done
-receipt today --dry-run   # render to stdout, do not write to printer
-receipt status            # device-status JSON: present, group ok, last-printed-date
-receipt test              # send a known-good 3-line smoke strip and exit
-```
+## Why it exists
 
-Exit codes: `0` success / already-printed-today, `2` bad args, `3` render
-failure, `4` device not present/writable, `5` state-file write failure.
+A printer wrapper has exactly one job that's easy to get wrong: don't print twice. A timer that fires, a manual run, a retry after a paper jam — any of them can double-print the same day. So the contract here is idempotence. `receipt today` checks a state file; if today is already recorded, it exits 0 and prints nothing. The state write is atomic (tempfile + rename), so a crash mid-write can't corrupt the record. Everything else — device absent, bad cable, render failure — gets a distinct exit code rather than a silent miss.
+
+## The printer
+
+Built and tested against a **MASUNG IP1000**: 58 mm, USB, ESC/POS, no auto-cutter (tear bar only), VID:PID `0485:7541`, bound to the in-tree `usblp` driver as `/dev/usb/lp0`. Writing that device needs membership in group `lp` (`usermod -aG lp $USER`, then re-login). `receipt status` reports whether the device and the group are in place.
 
 ## Install
 
@@ -30,31 +19,33 @@ git clone https://github.com/j0yen/daily-receipt-printer
 cd daily-receipt-printer
 cargo build --release
 install -Dm755 target/release/receipt ~/.local/bin/receipt
-./install.sh          # copies units/ to ~/.config/systemd/user/ and
-                      # enables daily-receipt.timer (OnCalendar 21:30, idempotent)
+./install.sh        # copy units/ to ~/.config/systemd/user/ and enable the timer
 ```
 
-Membership in group `lp` is required to write `/dev/usb/lp0`
-(`usermod -aG lp $USER`, then re-login). `receipt status` reports whether
-the device and group are in place.
+`install.sh` is idempotent and installs `daily-receipt.timer`, which fires `OnCalendar=*-*-* 21:30:00` (Persistent, so a missed day catches up). The service runs only when `/dev/usb/lp0` exists.
 
-## Acceptance
+## Quickstart
 
-9 acceptance criteria, all green (`cargo test --release`):
+```sh
+receipt today              # render + print today's strip; no-op if already printed
+receipt today --force      # reprint even if today is marked done
+receipt today --dry-run    # render to stdout, don't write to the printer
+receipt status --json      # device-status JSON: present, group ok, last-printed-date
+receipt test               # send the canonical 3-line smoke strip and exit
+```
 
-- **AC1** dry-run emits a non-empty ESC/POS stream beginning `0x1B 0x40`.
-- **AC2** no env / no flags synthesizes a quiet-day glyph (GS `*` raster).
-- **AC3** idempotent: second run for the same date exits 0 with an
-  "already printed" note; `--force` overrides.
-- **AC4** state-file write is atomic (tempfile + rename).
-- **AC5** `receipt status` returns valid JSON with all keys even when the
-  printer is absent (`device_present: false` is not an error).
-- **AC6** missing device path exits 4, leaves state unchanged.
-- **AC7** `units/*` parse cleanly under `systemd-analyze verify`.
-- **AC8** `install.sh` is idempotent.
-- **AC9** `receipt test` writes the canonical 78-byte smoke strip.
+Start with `receipt test` to confirm the path end to end, then `receipt today --dry-run` to inspect the bytes before committing paper.
+
+Exit codes: `0` printed or already-printed-today · `2` bad args · `3` render failure · `4` device absent or not writable · `5` state-file write failure.
+
+## How it works
+
+`receipt today` resolves the device (`--device`, else `$DAILY_RECEIPT_DEVICE`, else `/dev/usb/lp0`), renders the day's strip through the `daily-receipt` library, checks the state file, and — if today isn't recorded — writes the bytes and records the date atomically. `--summary` / `--content` override the inputs; otherwise it uses the upstream defaults. `status` is read-only and never errors on an absent printer: `device_present: false` is a fact, not a failure.
+
+## Where it fits
+
+The hardware end of the daily-receipt family. It depends on [`daily-receipt`](https://github.com/j0yen/daily-receipt) for the bytes; that core is fed by [`day-summarize`](https://github.com/j0yen/day-summarize), [`day-haiku`](https://github.com/j0yen/day-haiku), and [`day-stamps`](https://github.com/j0yen/day-stamps). [`daily-receipt-yearend-letter`](https://github.com/j0yen/daily-receipt-yearend-letter) closes the year. Built via the [`autobuilder`](https://github.com/j0yen/autobuilder) pipeline.
 
 ## License
 
-Dual-licensed under MIT or Apache-2.0, at your option.
-© 2026 Joe Yen.
+MIT or Apache-2.0, at your option. © 2026 Joe Yen.
